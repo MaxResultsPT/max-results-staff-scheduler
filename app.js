@@ -118,7 +118,7 @@ async function render(){
   const days=dateRange(selected);
   const calendar=mode==='Team calendar';
   const sessions=calendar
-    ? await data(db.rpc('calendar_sessions_with_moves',{first_day:days[0],last_day:days.at(-1)}))
+    ? await data(db.rpc('calendar_sessions_with_consults',{first_day:days[0],last_day:days.at(-1)}))
     : (await bookings(days[0],days[0])).filter(item=>item.trainer===staff.id && !item.cancelled);
   if(owner) [members,team]=await Promise.all([
     loadMembers(),
@@ -182,7 +182,7 @@ async function render(){
   }
 }
 function canMarkSession(session){
-  return !session.cancelled && Date.parse(session.starts)<=Date.now();
+  return !session.cancelled && !session.class_name;
 }
 function showBooking(panel,session,owner){
   const card=node(panel,'details');card.className='booking';
@@ -197,11 +197,11 @@ function showBooking(panel,session,owner){
   const moved=session.roster.filter(member=>member.status==='Rescheduled');
   const occupied=session.roster.length-away.length-moved.length;
   const pending=session.roster.filter(member=>member.status==='Unmarked').length;
-  node(card,'summary',timeFormat.format(start)+' · '+session.capacity+':1 · '+
+  node(card,'summary',timeFormat.format(start)+' · '+sessionKind(session)+' · '+
     (session.cancelled?'Cancelled':pending?pending+' to mark':session.roster.length?'Complete':'Empty roster')+
     (away.length?' · Away: '+away.map(member=>member.members?.name||'Member').join(', '):'')+
     (moved.length?' · Rescheduled: '+moved.map(member=>member.members?.name||'Member').join(', '):''));
-  if(canMarkSession(session) && pending) card.open=true;
+  if(canMarkSession(session) && pending && +start<=Date.now()) card.open=true;
   node(card,'p',session.duration+' min · '+(team.find(person=>person.id===session.trainer)?.name||staff.name)+
     ' · '+Math.max(0,session.capacity-occupied)+' spare').className='muted';
   const roll=node(card,'div');roll.className='roll';
@@ -310,7 +310,8 @@ function calendarLanes(events,minimumMinutes=0){
   return groups;
 }
 function sessionKind(event){
-  return event.class_name ? event.class_name+' (class)' : event.capacity+':1';
+  if(event.class_name) return event.class_name+' (class)';
+  return event.initial_consult?'Initial consult':event.capacity+':1';
 }
 function rosterText(event){
   if(event.class_name) return '';
@@ -832,6 +833,9 @@ function editBooking(session){
   const duration=field(slots,'Minutes','number',session?.duration??45);duration.min=5;duration.max=240;
   for(const input of [day,time,duration]) input.required=true;
   const trainer=select(form,'Trainer',team.map(person=>[person.id,person.name]),session?.trainer);
+  const type=session?null:select(form,'Booking type',[['pt','PT session'],['consult','Initial consult']]);
+  const isConsult=()=>session?.initial_consult || type?.value==='consult';
+  if(session?.initial_consult) node(form,'p','Initial consult');
   const capacity=select(form,'Session size',[['1','1:1'],['3','3:1'],['6','6:1']],session?.capacity??3);
   const recurrence=select(form,session?'Weekly repeat':'Repeat',session
     ? [['keep','Keep current repeat settings'],['indefinite','Repeat weekly until cancelled']]
@@ -840,8 +844,14 @@ function editBooking(session){
   const end=repeatEndDate(form,recurrence,day);
   const scope=session?.series_id?select(form,'Apply to',[['one','This session'],['following','This and future sessions']]):null;
   function syncRepeat(){
+    const consult=isConsult();
+    capacity.parentElement.hidden=recurrence.parentElement.hidden=Boolean(consult);
+    if(consult){
+      end.disabled=true;
+      end.parentElement.hidden=true;
+    }
     if(repeat){
-      const finite=recurrence.value==='finite';
+      const finite=!consult && recurrence.value==='finite';
       repeat.disabled=!finite;
       repeat.parentElement.hidden=!finite;
     }
@@ -855,20 +865,30 @@ function editBooking(session){
   let picks=[];
   function drawRoster(current){
     roster.replaceChildren();
-    picks=Array.from({length:Math.max(Number(capacity.value), ...current.map((value,index)=>value?index+1:0))},(_,index)=>select(roster,'Spot '+(index+1),
+    picks=Array.from({length:Math.max(isConsult()?1:Number(capacity.value), ...(isConsult()&&!session?[]:current.map((value,index)=>value?index+1:0)))},(_,index)=>select(roster,'Spot '+(index+1),
       [['','Spare'],...members.filter(member=>!member.archived || String(member.id)===String(current[index]))
         .map(member=>[member.id,member.name+(member.archived?' (archived)':'')])],current[index]??''));
   }
   drawRoster(initial);
   capacity.onchange=()=>drawRoster(picks.map(pick=>pick.value));
+  if(type) type.onchange=()=>{
+    if(isConsult()) recurrence.value='single';
+    recurrence.dispatchEvent(new Event('change'));
+    drawRoster(picks.map(pick=>pick.value));
+  };
   const actions=node(form,'div');actions.className='actions';
   button(actions,'Save booking',async()=>{
     if(!form.reportValidity()) return;
-    await data(db.rpc('save_booking',{booking:session?.id??null,following:scope?.value==='following' || recurrence.value==='indefinite',
-      trainer_id:trainer.value,local_start:day.value+'T'+time.value,minutes:Number(duration.value),
-      places:Number(capacity.value),member_ids:picks.map(pick=>pick.value).filter(Boolean).map(Number),
-      repeat_weeks:recurrence.value==='indefinite'?0:recurrence.value==='until'
-        ?weeklyOccurrenceCount(day.value,end.value):recurrence.value==='finite'?Number(repeat.value):1}));
+    const settings={booking:session?.id??null,trainer_id:trainer.value,
+      local_start:day.value+'T'+time.value,minutes:Number(duration.value),
+      member_ids:picks.map(pick=>pick.value).filter(Boolean).map(Number)};
+    if(isConsult()){
+      await data(db.rpc('save_initial_consult',settings));
+    }else{
+      await data(db.rpc('save_booking',{...settings,following:scope?.value==='following' || recurrence.value==='indefinite',
+        places:Number(capacity.value),repeat_weeks:recurrence.value==='indefinite'?0:recurrence.value==='until'
+          ?weeklyOccurrenceCount(day.value,end.value):recurrence.value==='finite'?Number(repeat.value):1}));
+    }
     selected=day.value;dialog.close();await render();
   },true);
   if(session) button(actions,'Cancel booking',async()=>{
