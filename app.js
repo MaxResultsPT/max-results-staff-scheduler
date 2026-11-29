@@ -118,7 +118,7 @@ async function render(){
   const days=dateRange(selected);
   const calendar=mode==='Team calendar';
   const sessions=calendar
-    ? await data(db.rpc('calendar_sessions_with_consults',{first_day:days[0],last_day:days.at(-1)}))
+    ? await data(db.rpc('calendar_sessions_with_consult_labels',{first_day:days[0],last_day:days.at(-1)}))
     : (await bookings(days[0],days[0])).filter(item=>item.trainer===staff.id && !item.cancelled);
   if(owner) [members,team]=await Promise.all([
     loadMembers(),
@@ -197,13 +197,13 @@ function showBooking(panel,session,owner){
   const moved=session.roster.filter(member=>member.status==='Rescheduled');
   const occupied=session.roster.length-away.length-moved.length;
   const pending=session.roster.filter(member=>member.status==='Unmarked').length;
-  node(card,'summary',timeFormat.format(start)+' · '+sessionKind(session)+' · '+
-    (session.cancelled?'Cancelled':pending?pending+' to mark':session.roster.length?'Complete':'Empty roster')+
+  node(card,'summary',timeFormat.format(start)+' · '+sessionKind(session)+(session.initial_consult&&!session.roster.length?'':' · ')+
+    (session.cancelled?'Cancelled':pending?pending+' to mark':session.roster.length?'Complete':session.initial_consult?'':'Empty roster')+
     (away.length?' · Away: '+away.map(member=>member.members?.name||'Member').join(', '):'')+
     (moved.length?' · Rescheduled: '+moved.map(member=>member.members?.name||'Member').join(', '):''));
   if(canMarkSession(session) && pending && +start<=Date.now()) card.open=true;
   node(card,'p',session.duration+' min · '+(team.find(person=>person.id===session.trainer)?.name||staff.name)+
-    ' · '+Math.max(0,session.capacity-occupied)+' spare').className='muted';
+    (session.initial_consult?'':' · '+Math.max(0,session.capacity-occupied)+' spare')).className='muted';
   const roll=node(card,'div');roll.className='roll';
   const picks=session.roster.map(member=>({
     member_id:member.member_id,
@@ -224,7 +224,7 @@ function showBooking(panel,session,owner){
     },true);
   }
   if(owner && !session.cancelled){
-    if(occupied<session.capacity+1) button(actions,occupied<session.capacity?'Add one-off member':'Add extra member',
+    if(!session.initial_consult && occupied<session.capacity+1) button(actions,occupied<session.capacity?'Add one-off member':'Add extra member',
       ()=>addOneOffMember(session.id,session.roster,occupied>=session.capacity));
     button(actions,'Edit booking',()=>editBooking(session));
   }
@@ -311,16 +311,16 @@ function calendarLanes(events,minimumMinutes=0){
 }
 function sessionKind(event){
   if(event.class_name) return event.class_name+' (class)';
-  return event.initial_consult?'Initial consult':event.capacity+':1';
+  return event.initial_consult?['Initial consult',event.consult_label].filter(Boolean).join(' · '):event.capacity+':1';
 }
 function rosterText(event){
   if(event.class_name) return '';
-  const names=event.member_names?.length ? event.member_names.join(', ') : 'No members booked';
+  const names=event.member_names?.length ? event.member_names.join(', ') : event.initial_consult?'':'No members booked';
   return names+(event.absence_labels?.length?' · Away / moved: '+event.absence_labels.join(', '):'');
 }
 function calendarCard(parent,label,event,owner){
   const card=button(parent,label,()=>showCalendarRoster(label,event,owner));
-  if(!event.class_name) node(card,'span',rosterText(event)).className='calendar-roster';
+  if(!event.class_name && rosterText(event)) node(card,'span',rosterText(event)).className='calendar-roster';
   return card;
 }
 function showCalendarRoster(label,event,owner){
@@ -332,7 +332,7 @@ function showCalendarRoster(label,event,owner){
     const list=node(dialog,'ul');
     for(const name of event.member_names) node(list,'li',name);
   }else{
-    node(dialog,'p','No members booked');
+    if(!event.initial_consult) node(dialog,'p','No members booked');
   }
   if(event.absence_labels?.length) node(dialog,'p','Away / moved: '+event.absence_labels.join(', '));
   const actions=node(dialog,'div'); actions.className='actions';
@@ -346,7 +346,7 @@ function showCalendarRoster(label,event,owner){
     dialog.close();
     editBooking(session);
   },true);
-  if(owner && !event.class_name && event.occupied<event.capacity+1) button(actions,
+  if(owner && !event.class_name && !event.initial_consult && event.occupied<event.capacity+1) button(actions,
     event.available?'Add one-off member':'Add extra member',async()=>{
     const roster=await data(db.from('roster').select('member_id').eq('session_id',event.id));
     dialog.close();
@@ -393,7 +393,7 @@ function renderPhoneCalendar(events,owner){
       card.setAttribute('aria-label',label+(event.class_name?'':' · '+rosterText(event)));
       node(card,'strong',title);
       if(event.class_name) node(card,'span',event.trainer_name).className='phone-event-detail';
-      else node(card,'span',rosterText(event)).className='phone-event-detail';
+      else if(rosterText(event)) node(card,'span',rosterText(event)).className='phone-event-detail';
       card.style.top=pixels(event.minute-first)+'px';
       card.style.height=pixels(event.duration)+'px';
       card.style.left=(100*event.lane/group.lanes.length)+'%';
@@ -835,7 +835,9 @@ function editBooking(session){
   const trainer=select(form,'Trainer',team.map(person=>[person.id,person.name]),session?.trainer);
   const type=session?null:select(form,'Booking type',[['pt','PT session'],['consult','Initial consult']]);
   const isConsult=()=>session?.initial_consult || type?.value==='consult';
-  if(session?.initial_consult) node(form,'p','Initial consult');
+  const consultLabel=field(form,'Consult label','text',session?.consult_label||'');
+  consultLabel.maxLength=100;
+  consultLabel.placeholder='e.g. Jamie — initial consult';
   const capacity=select(form,'Session size',[['1','1:1'],['3','3:1'],['6','6:1']],session?.capacity??3);
   const recurrence=select(form,session?'Weekly repeat':'Repeat',session
     ? [['keep','Keep current repeat settings'],['indefinite','Repeat weekly until cancelled']]
@@ -844,7 +846,10 @@ function editBooking(session){
   const end=repeatEndDate(form,recurrence,day);
   const scope=session?.series_id?select(form,'Apply to',[['one','This session'],['following','This and future sessions']]):null;
   function syncRepeat(){
-    const consult=isConsult();
+    const consult=Boolean(isConsult());
+    consultLabel.disabled=!consult;
+    consultLabel.required=consult;
+    consultLabel.parentElement.hidden=!consult;
     capacity.parentElement.hidden=recurrence.parentElement.hidden=Boolean(consult);
     if(consult){
       end.disabled=true;
@@ -859,13 +864,15 @@ function editBooking(session){
   }
   if(repeat){repeat.min=2;repeat.max=52;repeat.required=true;}
   recurrence.onchange=syncRepeat;
-  syncRepeat();
   const roster=node(form,'div');roster.className='stack';
+  syncRepeat();
   const initial=session?.roster.map(member=>member.member_id)||[];
   let picks=[];
   function drawRoster(current){
     roster.replaceChildren();
-    picks=Array.from({length:Math.max(isConsult()?1:Number(capacity.value), ...(isConsult()&&!session?[]:current.map((value,index)=>value?index+1:0)))},(_,index)=>select(roster,'Spot '+(index+1),
+    picks=[];
+    if(isConsult()) return;
+    picks=Array.from({length:Math.max(Number(capacity.value), ...current.map((value,index)=>value?index+1:0))},(_,index)=>select(roster,'Spot '+(index+1),
       [['','Spare'],...members.filter(member=>!member.archived || String(member.id)===String(current[index]))
         .map(member=>[member.id,member.name+(member.archived?' (archived)':'')])],current[index]??''));
   }
@@ -880,12 +887,11 @@ function editBooking(session){
   button(actions,'Save booking',async()=>{
     if(!form.reportValidity()) return;
     const settings={booking:session?.id??null,trainer_id:trainer.value,
-      local_start:day.value+'T'+time.value,minutes:Number(duration.value),
-      member_ids:picks.map(pick=>pick.value).filter(Boolean).map(Number)};
+      local_start:day.value+'T'+time.value,minutes:Number(duration.value)};
     if(isConsult()){
-      await data(db.rpc('save_initial_consult',settings));
+      await data(db.rpc('save_labelled_consult',{...settings,label:consultLabel.value.trim()}));
     }else{
-      await data(db.rpc('save_booking',{...settings,following:scope?.value==='following' || recurrence.value==='indefinite',
+      await data(db.rpc('save_booking',{...settings,member_ids:picks.map(pick=>pick.value).filter(Boolean).map(Number),following:scope?.value==='following' || recurrence.value==='indefinite',
         places:Number(capacity.value),repeat_weeks:recurrence.value==='indefinite'?0:recurrence.value==='until'
           ?weeklyOccurrenceCount(day.value,end.value):recurrence.value==='finite'?Number(repeat.value):1}));
     }
