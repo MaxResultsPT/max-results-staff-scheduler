@@ -118,7 +118,7 @@ async function render(){
   const days=dateRange(selected);
   const calendar=mode==='Team calendar';
   const sessions=calendar
-    ? await data(db.rpc('calendar_sessions_with_consult_labels',{first_day:days[0],last_day:days.at(-1)}))
+    ? await data(db.rpc('calendar_sessions_with_boxing',{first_day:days[0],last_day:days.at(-1)}))
     : (await bookings(days[0],days[0])).filter(item=>item.trainer===staff.id && !item.cancelled);
   if(owner) [members,team]=await Promise.all([
     loadMembers(),
@@ -311,7 +311,7 @@ function calendarLanes(events,minimumMinutes=0){
 }
 function sessionKind(event){
   if(event.class_name) return event.class_name+' (class)';
-  return event.initial_consult?['Initial consult',event.consult_label].filter(Boolean).join(' · '):event.capacity+':1';
+  return event.initial_consult?['Initial consult',event.consult_label].filter(Boolean).join(' · '):(event.boxing_pt?'Boxing PT · ':'')+event.capacity+':1';
 }
 function rosterText(event){
   if(event.class_name) return '';
@@ -833,7 +833,9 @@ function editBooking(session){
   const duration=field(slots,'Minutes','number',session?.duration??45);duration.min=5;duration.max=240;
   for(const input of [day,time,duration]) input.required=true;
   const trainer=select(form,'Trainer',team.map(person=>[person.id,person.name]),session?.trainer);
-  const type=session?null:select(form,'Booking type',[['pt','PT session'],['consult','Initial consult']]);
+  const type=session?.initial_consult?null:select(form,'Booking type',[
+    ['pt','PT session'],['boxing','Boxing PT'],...(!session?[['consult','Initial consult']]:[])
+  ],session?.boxing_pt?'boxing':'pt');
   const isConsult=()=>session?.initial_consult || type?.value==='consult';
   const consultLabel=field(form,'Consult label','text',session?.consult_label||'');
   consultLabel.maxLength=100;
@@ -891,7 +893,7 @@ function editBooking(session){
     if(isConsult()){
       await data(db.rpc('save_labelled_consult',{...settings,label:consultLabel.value.trim()}));
     }else{
-      await data(db.rpc('save_booking',{...settings,member_ids:picks.map(pick=>pick.value).filter(Boolean).map(Number),following:scope?.value==='following' || recurrence.value==='indefinite',
+      await data(db.rpc('save_typed_booking',{...settings,boxing:type.value==='boxing',member_ids:picks.map(pick=>pick.value).filter(Boolean).map(Number),following:scope?.value==='following' || recurrence.value==='indefinite',
         places:Number(capacity.value),repeat_weeks:recurrence.value==='indefinite'?0:recurrence.value==='until'
           ?weeklyOccurrenceCount(day.value,end.value):recurrence.value==='finite'?Number(repeat.value):1}));
     }
