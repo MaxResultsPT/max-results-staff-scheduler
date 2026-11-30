@@ -96,7 +96,7 @@ async function login() {
 async function start(){
   const {session}=await data(db.auth.getSession());
   if(!session) return login();
-  staff=await data(db.from('staff').select('id,name,role').eq('id',session.user.id).maybeSingle());
+  staff=await data(db.from('staff').select('id,name,role,can_create_bookings').eq('id',session.user.id).maybeSingle());
   if(!staff || !['owner','trainer'].includes(staff.role)){
     await db.auth.signOut(); login(); notice.textContent='This account has no staff access.'; return;
   }
@@ -122,7 +122,7 @@ async function render(){
     : (await bookings(days[0],days[0])).filter(item=>item.trainer===staff.id && !item.cancelled);
   if(owner) [members,team]=await Promise.all([
     loadMembers(),
-    data(db.from('staff').select('id,name,role').in('role',['owner','trainer']).order('name'))
+    data(db.from('staff').select('id,name,role,can_create_bookings').in('role',['owner','trainer']).order('name'))
   ]);
   if(calendar || owner){
     const savedColours=await data(db.rpc('trainer_calendar_colours'));
@@ -142,7 +142,17 @@ async function render(){
     });
     tab.setAttribute('aria-pressed',String(calendar===(view==='Team calendar')));
   }
-  if(owner) button(nav,'New booking',()=>editBooking(),true);
+  if(owner || staff.can_create_bookings) button(nav,'New booking',async()=>{
+    if(owner) return editBooking();
+    const choices=[];
+    const pageSize=200;
+    for(let offset=0;;offset+=pageSize){
+      const page=await data(db.rpc('booking_member_choices').range(offset,offset+pageSize-1));
+      choices.push(...page);
+      if(page.length<pageSize) break;
+    }
+    editBooking(null,choices,[staff]);
+  },true);
   const options=node(nav,'details'); options.className='schedule-menu';
   node(options,'summary',owner?'Manage':'Account');
   const menu=node(options,'div'); menu.className='actions';
@@ -451,6 +461,12 @@ async function manageUsers(){
       button(tools,'Edit name or colour',()=>editUserProfile(user));
       button(tools,'Reset password',()=>resetUserPassword(user));
       if(user.role==='trainer' && user.id!==staff.id){
+        const allowed=Boolean(team.find(person=>person.id===user.id)?.can_create_bookings);
+        button(tools,allowed?'Revoke booking creation':'Allow booking creation',async()=>{
+          await data(db.rpc('set_trainer_booking_permission',{target:user.id,enabled:!allowed}));
+          await render();
+          await manageUsers();
+        });
         button(tools,'Delete trainer',async()=>{
           if(!confirm('Permanently delete '+user.name+' and their sign-in account?')) return;
           await userManagement({action:'delete',id:user.id});
@@ -824,7 +840,7 @@ function showMemberStatistics(){
   button(form,'Close',()=>dialog.close());
   dialog.showModal();
 }
-function editBooking(session){
+function editBooking(session,bookingMembers=members,bookingTrainers=team){
   dialog.replaceChildren();
   const form=node(dialog,'form');node(form,'h2',session?'Edit booking':'New booking');
   const slots=node(form,'div');slots.className='row';
@@ -832,9 +848,9 @@ function editBooking(session){
   const time=field(slots,'Start time','time',session?timeFormat.format(new Date(session.starts)):'06:00');
   const duration=field(slots,'Minutes','number',session?.duration??45);duration.min=5;duration.max=240;
   for(const input of [day,time,duration]) input.required=true;
-  const trainer=select(form,'Trainer',team.map(person=>[person.id,person.name]),session?.trainer);
+  const trainer=select(form,'Trainer',bookingTrainers.map(person=>[person.id,person.name]),session?.trainer);
   const type=session?.initial_consult?null:select(form,'Booking type',[
-    ['pt','PT session'],['boxing','Boxing PT'],...(!session?[['consult','Initial consult']]:[])
+    ['pt','PT session'],['boxing','Boxing PT'],...(!session && staff.role==='owner'?[['consult','Initial consult']]:[])
   ],session?.boxing_pt?'boxing':'pt');
   const isConsult=()=>session?.initial_consult || type?.value==='consult';
   const consultLabel=field(form,'Consult label','text',session?.consult_label||'');
@@ -875,7 +891,7 @@ function editBooking(session){
     picks=[];
     if(isConsult()) return;
     picks=Array.from({length:Math.max(Number(capacity.value), ...current.map((value,index)=>value?index+1:0))},(_,index)=>select(roster,'Spot '+(index+1),
-      [['','Spare'],...members.filter(member=>!member.archived || String(member.id)===String(current[index]))
+      [['','Spare'],...bookingMembers.filter(member=>!member.archived || String(member.id)===String(current[index]))
         .map(member=>[member.id,member.name+(member.archived?' (archived)':'')])],current[index]??''));
   }
   drawRoster(initial);
