@@ -214,7 +214,15 @@ function showBooking(panel,session,owner){
   if(canMarkSession(session) && pending && +start<=Date.now()) card.open=true;
   node(card,'p',session.duration+' min · '+(team.find(person=>person.id===session.trainer)?.name||staff.name)+
     (session.initial_consult?'':' · '+Math.max(0,session.capacity-occupied)+' spare')).className='muted';
-  const roll=node(card,'div');roll.className='roll';
+  const actions=renderRollCall(card,session,render);
+  if(owner && !session.cancelled){
+    if(!session.initial_consult && occupied<session.capacity+1) button(actions,occupied<session.capacity?'Add one-off member':'Add extra member',
+      ()=>addOneOffMember(session.id,session.roster,occupied>=session.capacity));
+    button(actions,'Edit booking',()=>editBooking(session));
+  }
+}
+function renderRollCall(parent,session,onSave){
+  const roll=node(parent,'div');roll.className='roll';
   const picks=session.roster.map(member=>({
     member_id:member.member_id,
     select:select(roll,member.members?.name||'Member',statuses.map(status=>[status,status]),member.status),
@@ -222,7 +230,7 @@ function showBooking(panel,session,owner){
   }));
   const canMark=canMarkSession(session);
   for(const pick of picks) pick.select.disabled=!canMark || pick.moved;
-  const actions=node(card,'div');actions.className='actions';
+  const actions=node(parent,'div');actions.className='actions';
   if(canMark && picks.length){
     button(actions,'Mark unmarked attended',()=>picks.filter(pick=>pick.select.value==='Unmarked')
       .forEach(pick=>{pick.select.value='Attended';}));
@@ -230,14 +238,11 @@ function showBooking(panel,session,owner){
       await data(db.rpc('mark_roll',{booking:session.id,marks:picks.map(pick=>({
         member_id:pick.member_id,status:pick.select.value
       }))}));
-      await render();notice.textContent='Roll call saved.';
+      await onSave();
+      notice.textContent='Roll call saved.';
     },true);
   }
-  if(owner && !session.cancelled){
-    if(!session.initial_consult && occupied<session.capacity+1) button(actions,occupied<session.capacity?'Add one-off member':'Add extra member',
-      ()=>addOneOffMember(session.id,session.roster,occupied>=session.capacity));
-    button(actions,'Edit booking',()=>editBooking(session));
-  }
+  return actions;
 }
 const trainerPalette=[
   ['#e1efff','#16559c'],['#e4f5ec','#156044'],['#fce5ed','#982d59'],
@@ -351,6 +356,21 @@ function showCalendarRoster(label,event,owner){
     dialog.close();
     editClass(session);
   },true);
+  if(owner && !event.class_name && event.member_names?.length) button(actions,'Mark attendance',async()=>{
+    const session=await data(db.from('sessions').select('*,roster(member_id,status,moved_booking,members(name))')
+      .eq('id',event.id).single());
+    if(!canMarkSession(session) || !session.roster.length){
+      throw new Error('This booking no longer has a roll call. Reload the calendar.');
+    }
+    dialog.replaceChildren();
+    node(dialog,'h2','Mark attendance');
+    node(dialog,'p',label);
+    const controls=renderRollCall(dialog,session,async()=>{
+      await render();
+      dialog.close();
+    });
+    button(controls,'Back to booking',()=>showCalendarRoster(label,event,owner));
+  },true);
   if(owner && !event.class_name) button(actions,'Edit booking',async()=>{
     const session=await data(db.from('sessions').select('*,roster(member_id,status,moved_booking,members(name))').eq('id',event.id).single());
     dialog.close();
@@ -363,7 +383,7 @@ function showCalendarRoster(label,event,owner){
     addOneOffMember(event.id,roster,event.available===0);
   });
   button(actions,'Close',()=>dialog.close());
-  dialog.showModal();
+  if(!dialog.open) dialog.showModal();
 }
 function renderPhoneCalendar(events,owner){
   const section=node(app,'section'); section.className='phone-calendar';
