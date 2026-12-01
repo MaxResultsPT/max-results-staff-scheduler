@@ -638,6 +638,7 @@ function manageMembers(){
         show();
       };
       if(!person.archived) button(tools,'Reschedule',()=>showMemberReschedule(person));
+      button(tools,'Undo reschedule',()=>showUndoReschedule(person));
       button(tools,person.archived?'Restore':'Archive',()=>update(person.archived?'restore':'archive'));
       button(tools,'Delete',()=>update('delete'));
     }
@@ -874,6 +875,47 @@ async function showTodaysAttendance(){
     }
   }
   if(!dialog.open) dialog.showModal();
+}
+
+async function showUndoReschedule(person){
+  const moves=await data(db.rpc('undo_move_options',{person:person.id}));
+  dialog.replaceChildren();
+  const form=node(dialog,'form');
+  node(form,'h2','Undo reschedule · '+person.name);
+  button(form,'Back to members',manageMembers);
+  if(!moves.length){
+    node(form,'p','No rescheduled bookings to undo.');
+    return;
+  }
+  const describe=item=>{
+    const date=new Date(item.starts);
+    return dateKey(date)+' · '+timeFormat.format(date)+' · '+item.trainer_name;
+  };
+  const original=select(form,'Original session',moves.map(move=>[move.id,describe(move)]));
+  const details=node(form,'div');details.className='stack';
+  function showOptions(){
+    details.replaceChildren();
+    const move=moves.find(item=>String(item.id)===original.value);
+    if(!move.makeups.length){
+      node(details,'p','No unmarked make-up booking is available to remove.');
+      return;
+    }
+    if(!move.destination_id) node(details,'p','This older move has no saved link. Choose the exact make-up booking you want to remove.');
+    const options=move.makeups.map(item=>[item.id,describe(item)]);
+    if(!move.destination_id) options.unshift(['','Choose the make-up booking']);
+    const destination=select(details,'Make-up booking to remove',options);
+    destination.required=true;
+    button(details,'Restore original booking',async()=>{
+      if(!form.reportValidity()) return;
+      if(!confirm('Restore '+person.name+' to the original session and remove the selected make-up booking?')) return;
+      await data(db.rpc('undo_reschedule_member',{person:person.id,source:move.id,destination:Number(destination.value)}));
+      selected=dateKey(new Date(move.starts));mode='Team calendar';
+      dialog.close();await render();
+      notice.textContent='Reschedule undone. The original booking was restored.';
+    },true);
+  }
+  original.onchange=showOptions;
+  showOptions();
 }
 
 async function showMemberReschedule(person){
