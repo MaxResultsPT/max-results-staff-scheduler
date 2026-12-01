@@ -1,0 +1,10 @@
+{
+  "id": "./",
+  "name": "Max Results Staff Schedule",
+  "short_name": "Timetable",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#f2f6fb",
+  "theme_color": "#102941"
+}

@@ -100,7 +100,7 @@ async function start(){
   if(!staff || !['owner','trainer'].includes(staff.role)){
     await db.auth.signOut(); login(); notice.textContent='This account has no staff access.'; return;
   }
-  mode='Today'; selected=today();
+  mode=new URLSearchParams(location.search).get('view')==='team'?'Team calendar':'Today'; selected=today();
   await render();
 }
 async function loadMembers(){
@@ -161,11 +161,26 @@ async function render(){
     button(menu,'Recurring spare spots',showSpareSpots);
     button(menu,'Weekly training hours',showWeeklyTrainingHours);
     button(menu,'Member statistics',showMemberStatistics);
+    button(menu,"Today's attendance",showTodaysAttendance);
     button(menu,'Manage members',manageMembers);
     button(menu,'Set member away',setMemberAway);
     button(menu,'Manage users',manageUsers);
   }
-  button(menu,'Sign out',async()=>{await data(db.auth.signOut());await login();});
+  button(menu,'Enable notifications',enableStaffPush);
+  button(menu,'Send test notification',async()=>{
+    const registration=await navigator.serviceWorker?.getRegistration();
+    const subscription=await registration?.pushManager?.getSubscription();
+    if(!subscription) throw new Error('Enable notifications on this device first.');
+    await staffPushRequest({action:'test',endpoint:subscription.endpoint});
+    notice.textContent='Test queued. It should reach this device shortly.';
+  });
+  button(menu,'Disable notifications',async()=>{
+    await disableStaffPush();
+    notice.textContent='Notifications are off on this device.';
+  });
+  button(menu,'Sign out',async()=>{
+    try{await disableStaffPush();}finally{await data(db.auth.signOut());await login();}
+  });
   for(const conflict of repeatConflicts){
     const date=new Date(conflict.blocked_at);
     node(app,'p','Weekly repeat paused for '+conflict.trainer_name+' on '+dateKey(date)
@@ -786,6 +801,81 @@ async function showSpareSpots(){
   dialog.showModal();
 }
 
+async function staffPushRequest(payload){
+  const {session}=await data(db.auth.getSession());
+  if(!session) throw new Error('Sign in again.');
+  const result=await fetch(SUPABASE_URL.replace(/\/$/,'')+'/functions/v1/staff-push',{
+    method:'POST',headers:{Authorization:'Bearer '+session.access_token,apikey:SUPABASE_PUBLIC_KEY,
+      'Content-Type':'application/json'},body:JSON.stringify(payload)
+  });
+  const body=await result.json().catch(()=>null);
+  if(!result.ok) throw new Error(body?.error||'Could not update phone notifications.');
+  return body;
+}
+async function enableStaffPush(){
+  if(!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)){
+    throw new Error('On iPhone, add the timetable to the Home Screen and open it from there.');
+  }
+  if(await Notification.requestPermission()!=='granted') throw new Error('Allow notifications in your device settings.');
+  await navigator.serviceWorker.register('./staff-push-worker.js');
+  const registration=await navigator.serviceWorker.ready;
+  const {publicKey}=await staffPushRequest({action:'key'});
+  const encoded=publicKey.replace(/-/g,'+').replace(/_/g,'/');
+  const key=Uint8Array.from(atob(encoded),character=>character.charCodeAt(0));
+  let subscription=await registration.pushManager.getSubscription();
+  if(subscription?.options.applicationServerKey &&
+    String(new Uint8Array(subscription.options.applicationServerKey))!==String(key)){
+    await subscription.unsubscribe();
+    subscription=null;
+  }
+  subscription ||= await registration.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:key});
+  await staffPushRequest({action:'subscribe',subscription:subscription.toJSON()});
+  notice.textContent='Notifications enabled on this device.';
+}
+async function disableStaffPush(){
+  if(!('serviceWorker' in navigator)) return;
+  const registration=await navigator.serviceWorker.getRegistration();
+  const subscription=await registration?.pushManager?.getSubscription();
+  if(!subscription) return;
+  try{
+    await staffPushRequest({action:'unsubscribe',endpoint:subscription.endpoint});
+  }finally{
+    await subscription.unsubscribe();
+  }
+}
+
+async function showTodaysAttendance(){
+  const date=today();
+  const sessions=(await bookings(date,date)).filter(item=>!item.cancelled && !item.class_name && item.roster.length);
+  dialog.replaceChildren();
+  node(dialog,'h2',"Today's attendance");
+  node(dialog,'p',headings.format(new Date(date+'T00:00:00Z')));
+  const actions=node(dialog,'div');actions.className='actions';
+  button(actions,'Refresh',showTodaysAttendance);
+  button(actions,'Close',()=>dialog.close());
+  const totals=new Map();
+  for(const session of sessions){
+    if(!totals.has(session.trainer)) totals.set(session.trainer,[]);
+    totals.get(session.trainer).push(session);
+  }
+  if(!sessions.length) node(dialog,'p','No roll calls today.');
+  for(const trainer of team){
+    const assigned=totals.get(trainer.id)||[];
+    if(!assigned.length) continue;
+    const section=node(dialog,'section');
+    const marks=assigned.flatMap(session=>session.roster);
+    const count=status=>marks.filter(member=>member.status===status).length;
+    node(section,'h3',trainer.name);
+    node(section,'p',statuses.map(status=>status+': '+count(status)).join(' · '));
+    for(const session of assigned){
+      const row=node(section,'details');
+      node(row,'summary',timeFormat.format(new Date(session.starts))+' · '+sessionKind(session));
+      renderRollCall(row,session,showTodaysAttendance);
+    }
+  }
+  if(!dialog.open) dialog.showModal();
+}
+
 async function showMemberReschedule(person){
   const sources=await data(db.rpc('member_reschedule_options',{person:person.id}));
   dialog.replaceChildren();
@@ -793,7 +883,7 @@ async function showMemberReschedule(person){
   node(form,'h2','Reschedule '+person.name);
   button(form,'Back to members',manageMembers);
   if(!sources.length){
-    node(form,'p','No eligible recurring bookings found. You can move an upcoming unmarked booking or a recent booking marked Away.');
+    node(form,'p','No eligible bookings found. You can move an upcoming booking or a missed booking from the past seven days.');
     return;
   }
   const describe=item=>{
@@ -801,9 +891,9 @@ async function showMemberReschedule(person){
     return headings.format(new Date(dateKey(date)+'T00:00:00Z'))+' · '+timeFormat.format(date)
       +' · '+item.trainer_name+' · '+item.capacity+':1';
   };
-  const source=select(form,'Original recurring session',[
+  const source=select(form,'Original session',[
     ['', 'Choose an occurrence'],
-    ...sources.map(item=>[item.id,describe(item)+(item.status==='Away'?' · Away':'')])
+    ...sources.map(item=>[item.id,describe(item)+(item.status==='Unmarked'?'':' · '+item.status)])
   ]);
   const day=field(form,'Make-up date','date',today());
   day.min=today();
@@ -828,7 +918,7 @@ async function showMemberReschedule(person){
       item.id,describe(item)+' · '+item.available+' spare'
     ]));
     button(results,'Confirm one-off move',async()=>{
-      if(!confirm('Move '+person.name+' to this session for this week only?')) return;
+      if(!confirm('Move '+person.name+' to this session as a one-off?')) return;
       await data(db.rpc('reschedule_member',{person:person.id,source:sourceId,destination:Number(target.value)}));
       selected=chosenDay;mode='Team calendar';dialog.close();await render();
       notice.textContent=person.name+' was rescheduled for this occurrence.';
